@@ -6,7 +6,12 @@
 # repository tree.
 #
 # Usage: compile.sh <fqbn> [--src <sketch-dir>] [--build-dir <dir>]
+#                   [--config <file>] [--custom-defs <file>]
 #   --src        sketch directory to compile (default: <repo>/BSB_LAN)
+#   --config     BSB_LAN_config.h to use, e.g. a device's own configuration
+#                (default: BSB_LAN_config.h.default)
+#   --custom-defs  BSB_LAN_custom_defs.h to use
+#                (default: BSB_LAN_custom_defs.h.default)
 #   --build-dir  work directory; the sketch is copied to <dir>/BSB_LAN and the
 #                build output goes to <dir>/build
 #                (default: ${TMPDIR:-/tmp}/bsb-build/<fqbn, ':' and '=' -> '_'>)
@@ -30,7 +35,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 <fqbn> [--src <sketch-dir>] [--build-dir <dir>]" >&2
+  echo "Usage: $0 <fqbn> [--src <sketch-dir>] [--build-dir <dir>] [--config <file>] [--custom-defs <file>]" >&2
   exit 2
 }
 
@@ -38,11 +43,15 @@ repo_root=$(realpath "$(dirname "$0")/../..")
 fqbn=""
 src="$repo_root/BSB_LAN"
 build_dir=""
+config=""
+custom_defs=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --src) [ $# -ge 2 ] || usage; src=$2; shift 2 ;;
     --build-dir) [ $# -ge 2 ] || usage; build_dir=$2; shift 2 ;;
+    --config) [ $# -ge 2 ] || usage; config=$2; shift 2 ;;
+    --custom-defs) [ $# -ge 2 ] || usage; custom_defs=$2; shift 2 ;;
     -h|--help) usage ;;
     -*) usage ;;
     *) [ -z "$fqbn" ] || usage; fqbn=$1; shift ;;
@@ -51,6 +60,9 @@ done
 [ -n "$fqbn" ] || usage
 [ -f "$src/BSB_LAN.ino" ] || { echo "error: $src/BSB_LAN.ino not found" >&2; exit 2; }
 src=$(realpath "$src")
+for f in "$config" "$custom_defs"; do
+  [ -z "$f" ] || [ -f "$f" ] || { echo "error: $f not found" >&2; exit 2; }
+done
 
 if [ -z "$build_dir" ]; then
   build_dir="${TMPDIR:-/tmp}/bsb-build/${fqbn//[:=]/_}"
@@ -69,8 +81,8 @@ sketch="$build_dir/BSB_LAN"
 [ "$src" != "$sketch" ] || { echo "error: --src is the build copy itself" >&2; exit 2; }
 rm -rf "$sketch"
 cp -a "$src" "$sketch"
-cp "$sketch/BSB_LAN_config.h.default" "$sketch/BSB_LAN_config.h"
-cp "$sketch/BSB_LAN_custom_defs.h.default" "$sketch/BSB_LAN_custom_defs.h"
+cp "${config:-$sketch/BSB_LAN_config.h.default}" "$sketch/BSB_LAN_config.h"
+cp "${custom_defs:-$sketch/BSB_LAN_custom_defs.h.default}" "$sketch/BSB_LAN_custom_defs.h"
 
 args=(--fqbn "$fqbn" --build-path "$build_dir/build")
 if [ -d "$sketch/libraries" ]; then
