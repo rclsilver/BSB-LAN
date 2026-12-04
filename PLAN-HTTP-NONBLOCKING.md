@@ -343,6 +343,7 @@ indiquée.
     int read(uint8_t* buf, size_t size);
     int peek();
     uint8_t connected(); // true while prefix bytes remain
+    void stop();         // also drops the bytes left to replay [after review]
   };
   ```
 - `FakeClient` : `available`, `read`, `read(buf, n)`, `peek`, `connected`,

@@ -20,6 +20,13 @@ class FakeClient : public Stream {
   void closeRemote() { conn->remoteClosed = true; }  // the peer sent FIN
   const std::string& written() const { return conn->written; }
   int stopCount() const { return conn->stops; }
+  // Number of copies on this connection. A copy left behind keeps the
+  // connection's resources alive (on ESP32, NetworkClient's socket handle and
+  // receive buffer).
+  long handleCount() const { return conn.use_count(); }
+  // Bytes still unread when stop() was last called: closing a socket with
+  // unread data makes lwIP send a RST, which may discard the reply in flight.
+  size_t unreadAtStop() const { return conn->unreadAtStop; }
 
   // The Client interface. Every method is virtual, as in Client on the targets.
   int available() override { return static_cast<int>(conn->incoming.size()); }
@@ -54,6 +61,7 @@ class FakeClient : public Stream {
   virtual void stop() {
     conn->stops++;
     conn->stopped = true;
+    conn->unreadAtStop = conn->incoming.size();
     conn->incoming.clear();
   }
 
@@ -74,6 +82,7 @@ class FakeClient : public Stream {
     bool remoteClosed = false;
     bool stopped = false;
     int stops = 0;
+    size_t unreadAtStop = 0;
   };
 
   std::shared_ptr<Connection> conn;
