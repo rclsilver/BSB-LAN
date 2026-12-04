@@ -124,6 +124,7 @@
 #define MQTT_CMD_QUEUE_LEN 2  // MQTT messages received and waiting to be executed by the main loop
 #define MQTT_CMD_TOPIC_LEN 256  // bytes for the topic of a queued MQTT message, terminating NUL included
 #define MQTT_CMD_PAYLOAD_LEN 2048  // bytes for the payload of a queued MQTT message, as MQTTPubSubClient->setBufferSize(2048)
+#define DATALOG_BUFFER_LEN 2048  // bytes of datalog lines kept in RAM during an SD logging batch, to write them to the datalog file at once
 
 typedef struct {
   float number;
@@ -498,6 +499,7 @@ float avgValues[numAverages] = {0};
 float avgValues_Current[numAverages] = {0};
 int avgCounter = 1;
 #include "src/LogBatch/LogBatch.h"
+#include "src/LogBatch/DatalogBuffer.h"
 // Logging batches: loop() reads at most one logged parameter per pass, for one of them.
 LogStepArbiter logArbiter;
 LogBatch mqttLogBatch;
@@ -506,6 +508,7 @@ bool mqttLogNowPending = false;   // "log now" arrived while the MQTT batch was 
 bool sdUdpLogNowPending = false;  // same for the SD/UDP batch
 byte sdUdpLogOutputs = 0;       // CF_LOGMODE_SD_CARD and/or CF_LOGMODE_UDP: outputs of the running SD/UDP batch, chosen at its start
 IPAddress sdUdpLogBroadcastIp;  // UDP destination of the running SD/UDP batch, computed at its start
+DatalogBuffer<DATALOG_BUFFER_LEN> datalogBuffer;  // datalog lines of the running SD/UDP batch, written to the datalog file at its end
 LogBatch avgLogBatch;
 int loopCount = 0;
 
@@ -4348,6 +4351,7 @@ void transmitFile(File dataFile) {
  *   MQTT instance
  * *************************************************************** */
 void resetBoard() {
+  flushDatalogBuffer();  // datalog lines of a running SD/UDP batch must not be lost
   mqtt_disconnect();
   forcedflushToWebClient();
   delay(10);
@@ -4488,6 +4492,24 @@ bool createdatalogFileAndWriteHeader() {
     return true;
   }
   return false;
+}
+
+// Writes a chunk of datalogBuffer at the end of the datalog file, which is open only meanwhile.
+static void writeDatalogChunk(const char* data, size_t len) {
+  File dataFile = SDCard.open(datalogFileName, FILE_APPEND);
+  if (!dataFile) {
+    // if the file isn't open, pop up an error:
+    printToWebClient(MENU_TEXT_DTO "\r\n");
+    printFmtToDebug("Error opening %s!\r\n", datalogFileName);
+    return;
+  }
+  dataFile.write((const byte*)data, len);
+  dataFile.close();
+}
+
+// Writes the datalog lines kept in RAM to the datalog file.
+void flushDatalogBuffer() {
+  datalogBuffer.flush(writeDatalogChunk);
 }
 
 #ifdef ESP32
@@ -6421,6 +6443,7 @@ next_parameter:
         }
 
         if (p[1]=='D') { // access datalog file
+          flushDatalogBuffer();  // lines of a running SD/UDP batch: download, graph, deletion and cleanup need the whole file
   #if defined(ESP32)
           if (esp32_save_energy == true && network_type != WLAN) {
             bus->disableInterface();
@@ -7107,15 +7130,7 @@ next_parameter:
         int outBufLen = 0;
         logQueryParameter(log_parameters[i]);
         if (decodedTelegram.prognr >= 0) {
-          File dataFile;  // opened for each line, so that other requests find the file closed between two steps
-          if (sdUdpLogOutputs & CF_LOGMODE_SD_CARD) {
-            dataFile = SDCard.open(datalogFileName, FILE_APPEND);
-            if (!dataFile) {
-              // if the file isn't open, pop up an error:
-              printToWebClient(MENU_TEXT_DTO "\r\n");
-              printFmtToDebug("Error opening %s!\r\n", datalogFileName);
-            }
-          }
+          // The datalog line is kept in datalogBuffer, so that other requests find the datalog file closed between two steps
           if (sdUdpLogOutputs & CF_LOGMODE_UDP) udp_log.beginPacket(sdUdpLogBroadcastIp, UDP_LOG_PORT);
           outBufLen += sprintf_P(outBuf + outBufLen, "%lu;%s;%g;", millis(), GetDateTime(outBuf + outBufLen + 80), log_parameters[i].number);
 
@@ -7123,21 +7138,20 @@ next_parameter:
             //averages
             outBufLen += strlen(strcpy(outBuf + outBufLen, STR_24A_TEXT ". "));
           }
-          if (dataFile) {
+          if (sdUdpLogOutputs & CF_LOGMODE_SD_CARD) {
             if (previousDatalogDate.combined != currentDate.combined) {
+              flushDatalogBuffer();  // the position written to the index below is where this line starts
               File indexFile = SDCard.open(datalogIndexFileName, FILE_APPEND);
               if (indexFile) {
                 previousDatalogDate.combined = currentDate.combined;
-                File dataFile = SDCard.open(datalogFileName, FILE_READ);  // workaround line!
+                File dataFile = SDCard.open(datalogFileName, FILE_READ);
                 // Because of https://github.com/espressif/arduino-esp32/issues/11908
                 // dataFile.size() below would currently (2025-10-15) return random numbers
-                // for the dataFile already opened for FILE_APPEND!
-                // As a workaround, the code line above has been added, hiding the original
-                // dataFile with a local variable of the same name.
+                // for a file opened for FILE_APPEND, hence FILE_READ here.
                 // Notes:
-                // - Both the local dataFile and indexFile will be automatically closed
+                // - Both dataFile and indexFile will be automatically closed
                 //   when their scope ends.
-                // - We don't check for success in the workaround code line added above
+                // - We don't check for success in the code line above
                 //   because we really don't expect this to fail here, and we wouldn't
                 //   know how to meaningfully deal with it if it did, anyway.
                 long currentDatalogPosition = dataFile.size();
@@ -7147,25 +7161,25 @@ next_parameter:
               }
               else printFmtToDebug("Error opening %s for writing!\r\n", datalogIndexFileName);
             }
-            dataFile.print(outBuf);
+            datalogBuffer.append(outBuf, writeDatalogChunk);
           }
           if (sdUdpLogOutputs & CF_LOGMODE_UDP) udp_log.print(outBuf);
           outBufLen = 0;
           strcpy(outBuf + outBufLen, decodedTelegram.prognrdescaddr);
-          if (dataFile) dataFile.print(outBuf);
+          if (sdUdpLogOutputs & CF_LOGMODE_SD_CARD) datalogBuffer.append(outBuf, writeDatalogChunk);
           if (sdUdpLogOutputs & CF_LOGMODE_UDP) udp_log.print(outBuf);
           outBufLen = 0;
           if (decodedTelegram.sensorid) {
             outBufLen += sprintf_P(outBuf + outBufLen, "#%d", decodedTelegram.sensorid);
           }
           outBufLen += sprintf_P(outBuf + outBufLen, ";%s;%s\r\n", decodedTelegram.value, decodedTelegram.unit);
-          if (dataFile) dataFile.print(outBuf);
+          if (sdUdpLogOutputs & CF_LOGMODE_SD_CARD) datalogBuffer.append(outBuf, writeDatalogChunk);
           if (sdUdpLogOutputs & CF_LOGMODE_UDP) udp_log.print(outBuf);
           if (sdUdpLogOutputs & CF_LOGMODE_UDP) udp_log.endPacket();
-          if (dataFile) dataFile.close();
         }
       }
       if (!sdUdpLogBatch.active()) {
+        flushDatalogBuffer();
         lastLogTime = millis();
       }
     }

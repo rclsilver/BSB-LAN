@@ -304,9 +304,13 @@ d'un seul tenant, avec la liste blanche servie pendant ses attentes.
   3. sortie (publication MQTT, ligne SD/UDP, mise à jour de la moyenne) ;
   4. retour à la destination par défaut et restauration de `my_dev_*` à la fin
      du pas, puisqu'une autre source peut passer avant le pas suivant.
-- SD : le fichier journal est ouvert, puis fermé à chaque ligne, au lieu d'une
-  fois par lot. La logique de l'index de dates reste la même. `log_now`
-  déclenche un lot complet.
+- SD : les lignes du lot sont gardées dans un tampon RAM de 2 Ko
+  (`DATALOG_BUFFER_LEN`) et écrites en une fois en fin de lot. Le tampon est
+  aussi vidé quand il est plein, avant une mise à jour de l'index de dates (la
+  position notée est donc celle de la ligne), au début de la route `/D` et
+  dans `resetBoard()`. Le fichier reste fermé entre deux passages. `log_now`
+  déclenche un lot complet. [décision de Thomas après la relecture finale :
+  une ouverture par ligne usait la flash LittleFS jusqu'à 40 fois plus]
 - Moyennes : `avgCounter++` et l'écriture du fichier des moyennes se font en
   fin de lot.
 - Les lots MQTT et SD/UDP continuent à lire chacun la liste : pas de
@@ -365,8 +369,11 @@ d'un seul tenant, avec la liste blanche servie pendant ses attentes.
   état connu en JSON. Avant, ce chemin faisait une lecture bus et renvoyait du
   HTML sans rapport. L'IP de confiance s'applique aussi à `/dumpstate`.
   [après revue de la tâche 7]
-- SD : ouverture et fermeture du fichier à chaque ligne. Le contenu et le
-  format des lignes ne changent pas.
+- SD : le contenu et le format des lignes ne changent pas. Les lignes d'un lot
+  en cours sont en RAM jusqu'à sa fin : une coupure de courant pendant un lot
+  perd ces lignes, au plus un lot. La position notée dans l'index lors d'un
+  lot à cheval sur minuit est maintenant exacte ; l'original pouvait noter une
+  position trop petite.
 - MQTT : une commande est exécutée au passage suivant au lieu de l'être dans
   le callback. Les effets (une écriture, une relecture, une publication) ne
   changent pas.
@@ -375,14 +382,8 @@ d'un seul tenant, avec la liste blanche servie pendant ses attentes.
   présenter comme telle au mainteneur, dans une PR à part si possible.
 
 Relevés par la relecture finale de la branche [après revue] :
-- **Fichier journal ouvert et fermé à chaque ligne** (§5.7). À trancher avant
-  l'envoi en amont.
-  - Sur ESP32 avec journal en flash interne (LittleFS), chaque réouverture en
-    ajout recopie le dernier bloc incomplet, d'où environ un effacement de
-    4 Ko par ligne au lieu d'un par lot : jusqu'à environ 40 fois plus
-    d'usure.
-  - Sur carte SD, chaque ouverture parcourt la chaîne FAT du fichier, pour un
-    coût qui croît avec la taille du journal.
+- **Fichier journal ouvert et fermé à chaque ligne.** Réglé : les lignes
+  passent par un tampon RAM, voir §5.7.
 - **MQTT QoS 1.** L'accusé de réception part dès la mise en file. Une commande
   encore en file est donc perdue si la carte redémarre, ou si MQTT est coupé
   ou reconfiguré (`mqtt_disconnect()` vide la file). En contrepartie, le
