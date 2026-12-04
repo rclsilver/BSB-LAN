@@ -121,6 +121,9 @@
 #endif
 #define BSB_HTTP_QUEUE_MAX_AGE 30000  // ms a request may wait in queue before getting "503 Service Unavailable"
 #define BSB_HTTP_LINE_CAP 256  // bytes of a request line read ahead and replayed to the request handler
+#define MQTT_CMD_QUEUE_LEN 2  // MQTT messages received and waiting to be executed by the main loop
+#define MQTT_CMD_TOPIC_LEN 256  // bytes for the topic of a queued MQTT message, terminating NUL included
+#define MQTT_CMD_PAYLOAD_LEN 2048  // bytes for the payload of a queued MQTT message, as MQTTPubSubClient->setBufferSize(2048)
 
 typedef struct {
   float number;
@@ -7005,7 +7008,10 @@ next_parameter:
     if (mqtt_broker_addr[0] && (LoggingMode & CF_LOGMODE_MQTT)) { //Address was set and MQTT was enabled
 
       mqtt_connect();        //Luposoft, connect to mqtt
-      MQTTPubSubClient->loop();    //Luposoft: listen to incoming messages
+      if (mqttCommands.hasRoom()) {  // read a new message only when it can be queued
+        MQTTPubSubClient->loop();    //Luposoft: listen to incoming messages
+      }
+      mqtt_process_queued_command();
 
       if ((((millis() - lastMQTTTime >= (log_interval * 1000)) && log_interval > 0) || log_now > 0) && numLogValues > 0) {
         lastMQTTTime = millis();
