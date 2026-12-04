@@ -79,11 +79,13 @@ indiquée.
 - Créer : `tests/hardware/measure_http_latency.py`
 
 **Interfaces :**
-- Produit : `tests/build/compile.sh <fqbn> [<build-dir>]`. Le script copie
-  `BSB_LAN/` dans `<build-dir>` (par défaut `$TMPDIR/bsb-build/<fqbn
-  normalisé>`), y place `BSB_LAN_config.h` et `BSB_LAN_custom_defs.h` à partir
-  des `.default`, compile avec `arduino-cli`, affiche les tailles (programme
-  et RAM) et sort en erreur si la compilation échoue.
+- Produit : `tests/build/compile.sh <fqbn> [--src <sketch-dir>]
+  [--build-dir <dir>]`. Le script copie le sketch (par défaut `BSB_LAN/`)
+  dans `<dir>/BSB_LAN` (par défaut `$TMPDIR/bsb-build/<fqbn normalisé>`), y
+  place `BSB_LAN_config.h` et `BSB_LAN_custom_defs.h` à partir des
+  `.default`, compile avec `arduino-cli`, affiche les tailles (programme et
+  RAM) et une dernière ligne `SIZE <fqbn> program=N/M ram=N/M`, et sort en
+  erreur si la compilation échoue.
 - Produit : `measure_http_latency.py --url URL [--user U --password P]
   [--count 300] [--interval 1.0] [--timeout 60] [--csv FILE]`. Affiche
   min, p50, p95, p99, max et le nombre d'échecs. Le délai est mesuré de
