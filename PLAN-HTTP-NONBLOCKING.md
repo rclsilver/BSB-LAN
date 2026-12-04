@@ -147,7 +147,12 @@ indiquée.
   - `Serial` : sortie de trace capturée dans `fake::debugOutput` ;
   - `Serial1` de type `FakeSerial` ;
   - `digitalPinToPort`, `digitalPinToBitMask` et `portInputRegister`, qui
-    pointent sur `fake::rxPort` (1 = bus libre, 0 = bus tiré bas).
+    lisent un niveau de broche interne au simulateur (1 = bus libre, 0 = bus
+    tiré bas), piloté uniquement par `fake::setRxBusyBetween()`.
+  - Le banc compile avec `-funsigned-char`, comme toutes les cibles : le
+    contrôle d'écho de `_send()` compare un `char` à un `byte`. Les délais
+    sont bornés des deux côtés, à 1–2 ms près, puisque la simulation est
+    déterministe.
 - Produit (`namespace fake`) :
   - `reset()` ;
   - `uint32_t nowUs()` ;
