@@ -232,16 +232,20 @@ indiquée.
   ```
 - Règles :
   - **`serviceWait(ms)`.** Sans crochet, ou si le crochet est déjà en cours,
-    c'est `delay(ms)`. Sinon : un appel du crochet tout de suite, puis jusqu'à
-    `ms` écoulées, un appel dès que 10 ms sont passées depuis le précédent, et
-    `delay(1)` entre deux.
+    c'est `delay(ms)`. Sinon, jusqu'à `ms` écoulées : un appel du crochet dès
+    que 10 ms sont passées depuis la fin du précédent, y compris à l'entrée, et
+    `delay(1)` entre deux. `serviceWait(0)` sert donc le crochet une fois au
+    plus, et seulement s'il est dû. Partout, deux appels du crochet sont
+    séparés d'au moins 10 ms. [décision après revue]
   - **Verrou.** Pendant le crochet, `Send()` et `_send()` renvoient
     `BUS_NOTFREE`, et `GetMessage()` renvoie `false`. Aucun accès à l'UART ni
     à la broche, et la trace `"Bus access refused inside wait hook"`.
   - **Boucle d'attente de la réponse.** Si `GetMessage()` ne donne rien, que
-    le crochet est enregistré et que 10 ms se sont écoulées : appel du
-    crochet, puis un tour de plus garanti, même après l'échéance. Sinon,
-    `delayMicroseconds(205)`, comme aujourd'hui.
+    le crochet est enregistré, que l'échéance n'est pas passée et que 10 ms
+    se sont écoulées : appel du crochet. Ensuite, la boucle continue à lire
+    tant que `GetMessage()` rend des trames, même après l'échéance, dans la
+    limite des 15 trames. Une trame en erreur arrête cette lecture. Sinon,
+    `delayMicroseconds(205)`, comme aujourd'hui. [décision après revue]
 
 - [ ] **Étape 1 : écrire les tests qui échouent.**
   - `servicewait_without_hook_is_plain_delay` : la durée est exactement `ms`.
@@ -485,8 +489,10 @@ indiquée.
     `"\r\n"`, puis `"{\r\n"`, puis le corps. Sans authentification :
     `printAuthRequired()`.
   - **`handleDumpStatusClient(...)`** garde sa signature. Elle met à jour
-    `dumpStatus` (`active = true`), appelle `bus->serviceWait(0)` et renvoie
-    `true` si `dumpStatus.served` a augmenté. `dumpStatus.active = false`
+    `dumpStatus` (`active = true`), appelle `bus->serviceWait(0)` (crochet
+    servi s'il est dû) et renvoie `true` si `dumpStatus.served` a augmenté.
+    Les boucles de `/QD` l'appellent à répétition, donc une requête
+    `/dumpstate` est servie en 10 ms au plus. `dumpStatus.active = false`
     juste avant le `forcedflushToWebClient(); break;` final de `/QD`.
   - **`busWaitService()`** : verrou statique contre la récursion, puis
     `esp_task_wdt_reset()` sur ESP32, puis `httpReception()`.
