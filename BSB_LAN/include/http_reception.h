@@ -46,6 +46,11 @@ void printAuthRequired() {
 
 // Body of /JL, after the opening "{\r\n".
 void printJsonConfigBody() {
+  // listEnumValues() reads decodedTelegram (type, isswitch, enable_byte,
+  // payload) to decide how to list enum values: without a reset, the possible
+  // values of the configuration options would depend on the last telegram
+  // decoded, e.g. a "disabled" entry left over from a parameter read before.
+  resetDecodedTelegram();
   generateJSONwithConfig();
   printToWebClient("\r\n}\r\n");
 }
