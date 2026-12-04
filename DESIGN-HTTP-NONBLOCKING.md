@@ -374,6 +374,31 @@ d'un seul tenant, avec la liste blanche servie pendant ses attentes.
   devient indépendante du dernier télégramme. C'est une correction, à
   présenter comme telle au mainteneur, dans une PR à part si possible.
 
+Relevés par la relecture finale de la branche [après revue] :
+- **Fichier journal ouvert et fermé à chaque ligne** (§5.7). À trancher avant
+  l'envoi en amont.
+  - Sur ESP32 avec journal en flash interne (LittleFS), chaque réouverture en
+    ajout recopie le dernier bloc incomplet, d'où environ un effacement de
+    4 Ko par ligne au lieu d'un par lot : jusqu'à environ 40 fois plus
+    d'usure.
+  - Sur carte SD, chaque ouverture parcourt la chaîne FAT du fichier, pour un
+    coût qui croît avec la taille du journal.
+- **MQTT QoS 1.** L'accusé de réception part dès la mise en file. Une commande
+  encore en file est donc perdue si la carte redémarre, ou si MQTT est coupé
+  ou reconfiguré (`mqtt_disconnect()` vide la file). En contrepartie, le
+  broker rejoue moins, donc moins de doublons.
+- **« Journaliser maintenant » arrivé pendant un lot.** Un changement de valeur
+  PPS ou `/LN` est différé : un nouveau lot démarre dès que le lot en cours se
+  termine.
+- **Destination explicite, découverte incomplète.** Comme la destination est
+  rétablie à chaque pas, un paramètre `!dest` relance `GetDevId()` à chaque
+  pas. Tant que la découverte n'a pas abouti (chauffage absent, appareils
+  manquants), chacun de ces pas coûte donc un scan de 10 s, contre un par
+  changement de destination dans le lot auparavant.
+- **`BSB_HTTP_*` et `MQTT_CMD_*` sont définies avant l'inclusion de
+  `BSB_LAN_config.h`.** Pour les redéfinir, il faut un `#undef`, comme pour
+  les autres valeurs de ce bloc.
+
 ## 8. Limites de réactivité restantes
 
 - Entre deux appels du crochet, la liste blanche ne répond pas pendant :
@@ -402,6 +427,12 @@ d'un seul tenant, avec la liste blanche servie pendant ses attentes.
 - Une requête en cours de traitement n'expire pas : une page `/K` complète sans
   chauffage peut durer plusieurs minutes, et une écriture déjà commencée va à
   son terme.
+- **`/dumpstate` derrière un `/QD` encore en file.** Si `/QD` attend en file
+  quand l'interface interroge `/dumpstate` (200 ms après le clic), cette
+  requête part aussi en file : sur Due elle reçoit tout de suite un 503, sur
+  ESP32 elle attend la fin du vidage ou les 30 s. L'interface réessaie
+  chaque seconde et retrouve la progression dès que `/QD` a démarré.
+  [après revue]
 
 ## 9. Validation
 

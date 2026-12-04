@@ -502,6 +502,8 @@ int avgCounter = 1;
 LogStepArbiter logArbiter;
 LogBatch mqttLogBatch;
 LogBatch sdUdpLogBatch;
+bool mqttLogNowPending = false;   // "log now" arrived while the MQTT batch was running: start another one when it ends
+bool sdUdpLogNowPending = false;  // same for the SD/UDP batch
 byte sdUdpLogOutputs = 0;       // CF_LOGMODE_SD_CARD and/or CF_LOGMODE_UDP: outputs of the running SD/UDP batch, chosen at its start
 IPAddress sdUdpLogBroadcastIp;  // UDP destination of the running SD/UDP batch, computed at its start
 LogBatch avgLogBatch;
@@ -7044,7 +7046,9 @@ next_parameter:
       }
       mqtt_process_queued_command();
 
-      if (!mqttLogBatch.active() && logIntervalDue(millis(), lastMQTTTime, log_interval, log_now > 0) && numLogValues > 0) {
+      if (log_now > 0 && mqttLogBatch.active()) mqttLogNowPending = true;
+      if (!mqttLogBatch.active() && logIntervalDue(millis(), lastMQTTTime, log_interval, log_now > 0 || mqttLogNowPending) && numLogValues > 0) {
+        mqttLogNowPending = false;
         lastMQTTTime = millis();
         mqttLogBatch.start();
       }
@@ -7068,7 +7072,9 @@ next_parameter:
   }
 
   if ((LoggingMode & (CF_LOGMODE_SD_CARD|CF_LOGMODE_UDP))) {
-    if (!sdUdpLogBatch.active() && logIntervalDue(millis(), lastLogTime, log_interval, log_now > 0)) {
+    if (log_now > 0 && sdUdpLogBatch.active()) sdUdpLogNowPending = true;
+    if (!sdUdpLogBatch.active() && logIntervalDue(millis(), lastLogTime, log_interval, log_now > 0 || sdUdpLogNowPending)) {
+      sdUdpLogNowPending = false;
 //    SetDateTime(); // receive inital date/time from heating system
       log_now = 0;
       sdUdpLogOutputs = LoggingMode & CF_LOGMODE_UDP;

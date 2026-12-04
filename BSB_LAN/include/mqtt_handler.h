@@ -538,7 +538,7 @@ void mqtt_disconnect() {
   }
 }
 
-//Luposoft: Funktionen mqtt_callback
+//Luposoft: Funktionen mqtt_callback (body now in mqtt_process_command(); mqtt_callback() below only queues)
 /*  Function: mqtt_process_command()
  *  Does:     executes an incoming mqtt-message from broker, queued by mqtt_callback()
  *            Example: set <mqtt2Server> publish <MQTTTopicPrefix> S700=1
