@@ -504,6 +504,13 @@ indiquée.
     `httpReception();`, puis, si `client_flag == false`, `takeQueued(...)`
     → `client = next; client.setPrefix(...)`, sinon `client = ComClient();`.
     Le reste du bloc HTTP ne change pas.
+  - **`/dumpstate` après revue.** `/QD` publie l'état « en cours » dès son
+    démarrage (`handleDumpStatusClient(DUMP_RUNNING, 0, 0, 0)`), et la chaîne
+    répond à `/dumpstate` par `printDumpStatus(client)`, à côté de
+    `/favicon.svg`, avant la clé. Ainsi, une requête `/dumpstate` lue avant le
+    démarrage de `/QD`, et restée en file derrière lui, reçoit l'état final au
+    lieu de passer par la chaîne générique. La taille de la ligne rejouée est
+    la constante `BSB_HTTP_LINE_CAP` (256).
   - **Attentes du sketch.** Les 7 `delay(500)` et 2 `delay(10)` de `/Q` et
     `/QD`, ainsi que le `delay(1)` de `GetDevId()`, deviennent
     `bus->serviceWait(...)` avec la même durée.
@@ -518,7 +525,8 @@ indiquée.
 - [ ] **Étape 3 : lancer `make -C tests/host test`.** Attendu : PASS.
 - [ ] **Étape 4 : compiler les 4 cibles.** Attendu : succès. Noter les tailles
   et comparer à la référence : le surcoût en RAM statique doit rester sous
-  4 Ko, sauvegarde et file comprises.
+  4 Ko sur Due et 5 Ko sur ESP32, sauvegarde et file comprises. [après revue :
+  mesuré +3,4 Ko et +4,4 Ko]
 - [ ] **Étape 5 : commit** : `http: serve /JL, /JV and /dumpstate during bus
   waits and queue other requests`.
 

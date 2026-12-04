@@ -361,6 +361,10 @@ d'un seul tenant, avec la liste blanche servie pendant ses attentes.
 - L'ordre de traitement entre clients peut changer : une requête de la liste
   blanche arrivée plus tard peut passer avant une requête en file.
 - Pendant `/QD`, les autres requêtes ne sont plus fermées.
+- `/dumpstate` hors d'un vidage : la chaîne principale répond par le dernier
+  état connu en JSON. Avant, ce chemin faisait une lecture bus et renvoyait du
+  HTML sans rapport. L'IP de confiance s'applique aussi à `/dumpstate`.
+  [après revue de la tâche 7]
 - SD : ouverture et fermeture du fichier à chaque ligne. Le contenu et le
   format des lignes ne changent pas.
 - MQTT : une commande est exécutée au passage suivant au lieu de l'être dans

@@ -114,6 +114,13 @@
 
 #define UDP_LOG_PORT 6502 // UDP log port number
 #define QUERY_RETRIES  3
+#if defined(ESP32)
+#define BSB_HTTP_SLOTS 4  // HTTP connections being read or waiting in queue at once
+#else
+#define BSB_HTTP_SLOTS 2  // W5x00 Ethernet chips have few sockets
+#endif
+#define BSB_HTTP_QUEUE_MAX_AGE 30000  // ms a request may wait in queue before getting "503 Service Unavailable"
+#define BSB_HTTP_LINE_CAP 256  // bytes of a request line read ahead and replayed to the request handler
 
 typedef struct {
   float number;
@@ -407,7 +414,8 @@ static const size_t certs_bundle_len = sizeof(certs_bundle);
 static ComClientSecure tlsClient;
 #endif
 static Client* mqtt_client = nullptr;
-ComClient client;
+#include "src/HttpQueue/PrefixedClient.h"
+PrefixedClient<ComClient, BSB_HTTP_LINE_CAP> client;  // replays the request bytes that httpReception() has already read
 ComClient telnetClient;
 ComClient *max_cul;
 
@@ -792,77 +800,6 @@ int recognize_mime(char *str) {
 //          else mimetype = 0;
   // You can add more MIME types here
   return mimetype;
-}
-
-bool handleDumpStatusClient(DumpState state, uint8_t device, uint16_t current, uint16_t total) {
-  ComClient statusClient = server->accept();
-  if (!statusClient) {
-    return false;
-  }
-
-  char request[64];
-  uint8_t pos = 0;
-  unsigned long request_timeout = millis() + 100;
-
-  // Nur die erste HTTP-Zeile interessiert uns
-  while (statusClient.connected() &&
-         millis() < request_timeout &&
-         pos < sizeof(request) - 1) {
-
-    if (statusClient.available()) {
-      char c = statusClient.read();
-
-      if (c == '\n') {
-        break;
-      }
-
-      if (c != '\r') {
-        request[pos++] = c;
-      }
-    }
-  }
-
-  request[pos] = '\0';
-
-  // Während des Dumps akzeptieren wir ausschließlich /dumpstate
-  if (strncmp(request, "GET /dumpstate ", 15) != 0) {
-    statusClient.stop();
-    return false;
-  }
-
-  statusClient.println("HTTP/1.1 200 OK");
-  statusClient.println("Content-Type: application/json");
-  statusClient.println("Cache-Control: no-store");
-  statusClient.println("Connection: close");
-  statusClient.println();
-
-  statusClient.print("{\"state\":\"");
-
-  switch (state) {
-    case DUMP_SUCCESS:
-      statusClient.print("success");
-      break;
-
-    case DUMP_FAILED:
-      statusClient.print("failed");
-      break;
-
-    default:
-      statusClient.print("running");
-      break;
-  }
-
-  statusClient.print("\",\"device\":");
-  statusClient.print(device);
-  statusClient.print(",\"current\":");
-  statusClient.print(current);
-  statusClient.print(",\"total\":");
-  statusClient.print(total);
-  statusClient.print("}");
-
-  statusClient.stop();
-
-  return true;
 }
 
 void setBusType() {
@@ -4205,7 +4142,7 @@ bool GetDevId() {
               }
             }
           }
-          delay(1);
+          bus->serviceWait(1);
         }
         for (uint i=0;i<sizeof(dev_lookup)/sizeof(dev_lookup[0]);i++) {
           if (dev_lookup[i].dev_id == 0xFF) break;
@@ -4589,6 +4526,7 @@ void internalLEDBlinking(uint16_t period, uint16_t count) {
 
 #include "include/pps_handling.h"
 #include "include/broadcast_msg_handling.h"
+#include "include/http_reception.h"
 
 /** *****************************************************************
  *  Function:
@@ -4694,14 +4632,23 @@ void loop() {
   } // endelse, NOT in monitor mode
 
   // Listen for incoming clients
-  client = server->accept();
+  httpReception();
+  {
+    ComClient next;
+    uint8_t prefix[BSB_HTTP_LINE_CAP];  // HttpQueue's request line buffer
+    uint16_t prefixLen = 0;
+    if (client_flag == false && httpQueue.takeQueued(millis(), next, prefix, prefixLen)) {
+      client = next;
+      client.setPrefix(prefix, prefixLen);
+    } else {
+      client = ComClient();
+    }
+  }
   if ((client || SerialOutput->available()) && client_flag == false) {
     client_flag = true;
 
     IPAddress remoteIP = client.remoteIP();
-    // Use the overriden operater for a safe comparison, note, that != is not overriden.
-    if ((trusted_ip_addr[0] != 0 && ! (remoteIP == trusted_ip_addr))
-       && (trusted_ip_addr2[0] != 0 && ! (remoteIP == trusted_ip_addr2))) {
+    if (!isTrustedClient(remoteIP)) {
           // reject clients from unauthorized IP addresses;
       printFmtToDebug("Rejected access from %d.%d.%d.%d (Trusted 1: %d.%d.%d.%d, Trusted 2: %d.%d.%d.%d.\r\n",
         remoteIP[0], remoteIP[1], remoteIP[2], remoteIP[3],
@@ -4797,7 +4744,7 @@ void loop() {
               char base64_user_pass[88] = { 0 };
               int user_pass_len = strlen(USER_PASS);
               Base64.encode(base64_user_pass, USER_PASS, user_pass_len);
-              if (!(httpflags & HTTP_AUTH) && USER_PASS[0] && strstr(outBuf + buffershift,"uthorization: Basic")!=0 && strstr(outBuf + buffershift,base64_user_pass)!=0) { // HTML headers seem to be case-insensitive, some clients send "authorization" instead of "Authorization". Here this can be covered by just removing the first letter, but with other HTTP header tests above, this might be more complicated...
+              if (!(httpflags & HTTP_AUTH) && USER_PASS[0] && headerLineGrantsBasicAuth(outBuf + buffershift, base64_user_pass)) { // HTML headers seem to be case-insensitive, some clients send "authorization" instead of "Authorization". Here this can be covered by just removing the first letter, but with other HTTP header tests above, this might be more complicated...
                 httpflags |= HTTP_AUTH;
               }
               memset(outBuf + buffershift,0, charcount);
@@ -4818,8 +4765,7 @@ void loop() {
         cLineBuffer[bPlaceInBuffer]=0;
         // if no credentials found in HTTP header, send 401 Authorization Required
         if (USER_PASS[0] && !(httpflags & HTTP_AUTH) && isSerial == false) {
-          printHTTPheader(HTTP_AUTH_REQUIRED, MIME_TYPE_TEXT_HTML, HTTP_ADD_CHARSET_TO_HEADER, HTTP_FILE_NOT_GZIPPED, HTTP_NO_DOWNLOAD, HTTP_DO_NOT_CACHE);
-          printPStr(auth_req_html, sizeof(auth_req_html));
+          printAuthRequired();
           forcedflushToWebClient();
           client.stop();
           break;
@@ -4857,6 +4803,12 @@ void loop() {
           printToWebClient("\r\n");
           printPStr(svg_favicon, sizeof(svg_favicon));
           flushToWebClient();
+          break;
+        }
+
+        // A /dumpstate that waited in queue behind its /QD gets the final progress (see http_reception.h).
+        if (!strcmp(cLineBuffer, "/dumpstate")) {
+          printDumpStatus(client);
           break;
         }
 
@@ -5306,6 +5258,7 @@ void loop() {
             printToWebClient(MENU_TEXT_NOQ "\r\n\r\n");
             break;
           }
+          handleDumpStatusClient(DUMP_RUNNING, 0, 0, 0);  // Publish at once: the web UI asks for /dumpstate right after starting the dump.
 
           printToWebClient("\r\n");
           flushToWebClient();
@@ -5439,7 +5392,7 @@ void loop() {
               while (bus->Send(TYPE_QUR, cmd_ids[i], msg, tx_msg) != BUS_OK && (millis() < timeout)) {
                 printTelegram(tx_msg, -1);
                 printTelegram(msg, -1);
-                delay(500);
+                bus->serviceWait(500);
               }
               printTelegram(tx_msg, -1);
               printTelegram(msg, -1);
@@ -5453,7 +5406,7 @@ void loop() {
               printTelegram(tx_msg, -1);
               printTelegram(msg, -1);
               printlnToDebug("Didn't receive matching telegram, resending...");
-              delay(500);
+              bus->serviceWait(500);
             }
             printTelegram(tx_msg, -1);
             printTelegram(msg, -1);
@@ -5464,7 +5417,7 @@ void loop() {
                 printTelegram(tx_msg, -1);
                 printTelegram(msg, -1);
                 printToWebClient("Didn't receive matching telegram, resending...\r\n");
-                delay(500);
+                bus->serviceWait(500);
               }
               printTelegram(tx_msg, -1);
               printTelegram(msg, -1);
@@ -5486,7 +5439,7 @@ void loop() {
                     printTelegram(tx_msg, -1);
                     printTelegram(msg, -1);
                     printToWebClient("Didn't receive matching telegram, resending...\r\n");
-                    delay(500);
+                    bus->serviceWait(500);
                     continue;
                   }
 
@@ -5498,7 +5451,7 @@ void loop() {
                     printTelegram(msg, -1);
                     printToWebClient("Received telegram with zero length, ignoring.\r\n");
                     flushToWebClient();
-                    delay(500);
+                    bus->serviceWait(500);
                     continue;
                   }
                   if (received_counter != IA1_counter) {
@@ -5506,7 +5459,7 @@ void loop() {
                     printTelegram(msg, -1);
                     printToWebClient("Didn't receive requested line (wrong counter).\r\n");
                     flushToWebClient();
-                    delay(500);
+                    bus->serviceWait(500);
                     continue;
                   }
 
@@ -5576,7 +5529,7 @@ void loop() {
                     printTelegram(tx_msg, -1);
                     printTelegram(msg, -1);
                     printToWebClient("Didn't receive matching telegram, resending...\r\n");
-                    delay(500);
+                    bus->serviceWait(500);
                     continue;
                   }
 
@@ -5587,7 +5540,7 @@ void loop() {
                     printTelegram(msg, -1);
                     printToWebClient("Didn't receive requested line (wrong counter).\r\n");
                     flushToWebClient();
-                    delay(500);
+                    bus->serviceWait(500);
                     continue;
                   }
 
@@ -5633,7 +5586,7 @@ void loop() {
                   if (handleDumpStatusClient(dump_state, dump_device, dump_current, dump_total)) {
                     break;
                   }
-                  delay(10);
+                  bus->serviceWait(10);
                 }
               }
               outBuf[0] = 0;
@@ -5652,7 +5605,7 @@ void loop() {
               if (handleDumpStatusClient(dump_state, dump_device, dump_current, dump_total)) {
                 break;
               }
-              delay(10);
+              bus->serviceWait(10);
             }
           }
           printToWebClient("\r\n" MENU_TEXT_QFE ".\r\n");
@@ -5671,6 +5624,7 @@ void loop() {
           }
           bus->setBusType(bus->getBusType(), myAddr, destAddr);   // return to original destination address
 //            if (!(httpflags & HTTP_FRAG)) webPrintFooter();
+          dumpStatus.active = false;
           forcedflushToWebClient();
           break;
         }
@@ -5843,7 +5797,7 @@ void loop() {
 // JSON URL-commands that do not require a POST body
 
           if (p[2] == 'V') { // JSON API version
-            printFmtToWebClient("\"api_version\": \"" JSON_MAJOR "." JSON_MINOR "\"\r\n}");
+            printJsonVersionBody();
             forcedflushToWebClient();
             break;
           }
@@ -6014,8 +5968,7 @@ void loop() {
             break;
           }
           if (p[2] == 'L') {
-            generateJSONwithConfig();
-            printToWebClient("\r\n}\r\n");
+            printJsonConfigBody();
             forcedflushToWebClient();
             break;
           }
@@ -8330,6 +8283,7 @@ active_cmdtbl_size = sizeof(cmdtbl)/sizeof(cmdtbl[0]);
 
   printlnToDebug("Start network services");
   server->begin();
+  bus->setWaitHook(busWaitService);
 
   if (save_debug_mode == 2)
   telnetServer->begin();
