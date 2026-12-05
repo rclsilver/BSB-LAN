@@ -124,6 +124,7 @@
 #define MQTT_CMD_QUEUE_LEN 2  // MQTT messages received and waiting to be executed by the main loop
 #define MQTT_CMD_TOPIC_LEN 256  // bytes for the topic of a queued MQTT message, terminating NUL included
 #define MQTT_CMD_PAYLOAD_LEN 2048  // bytes for the payload of a queued MQTT message, as MQTTPubSubClient->setBufferSize(2048)
+#define DATALOG_BUFFER_LEN 2048  // bytes of datalog lines kept in RAM during an SD logging batch, to write them to the datalog file at once
 
 typedef struct {
   float number;
@@ -497,6 +498,18 @@ float avgValues_Old[numAverages] = {0};
 float avgValues[numAverages] = {0};
 float avgValues_Current[numAverages] = {0};
 int avgCounter = 1;
+#include "src/LogBatch/LogBatch.h"
+#include "src/LogBatch/DatalogBuffer.h"
+// Logging batches: loop() reads at most one logged parameter per pass, for one of them.
+LogStepArbiter logArbiter;
+LogBatch mqttLogBatch;
+LogBatch sdUdpLogBatch;
+bool mqttLogNowPending = false;   // "log now" arrived while the MQTT batch was running: start another one when it ends
+bool sdUdpLogNowPending = false;  // same for the SD/UDP batch
+byte sdUdpLogOutputs = 0;       // CF_LOGMODE_SD_CARD and/or CF_LOGMODE_UDP: outputs of the running SD/UDP batch, chosen at its start
+IPAddress sdUdpLogBroadcastIp;  // UDP destination of the running SD/UDP batch, computed at its start
+DatalogBuffer<DATALOG_BUFFER_LEN> datalogBuffer;  // datalog lines of the running SD/UDP batch, written to the datalog file at its end
+LogBatch avgLogBatch;
 int loopCount = 0;
 
 byte config_level = 0;
@@ -982,6 +995,27 @@ void return_to_default_destination(int destAddr){
     if (debug_mode == DEVELOPER_DEBUG) {
       printFmtToDebug("Bus destination already set to %d, no change necessary.\r\n", destAddr);
     }
+  }
+}
+
+// Queries a logged parameter on its destination, if it has one, then returns to the default
+// destination and device right away: other requests may use the bus before the next logging step.
+static void logQueryParameter(const parameter& param) {
+  uint8_t destAddr = bus->getBusDest();
+  uint8_t save_my_dev_fam = my_dev_fam;
+  uint8_t save_my_dev_var = my_dev_var;
+  uint16_t save_my_dev_oc = my_dev_oc;
+  uint32_t save_my_dev_serial = my_dev_serial;
+  if (param.dest_addr > -1) {
+    set_temp_destination(param.dest_addr);
+  }
+  query(param.number);
+  if (destAddr != bus->getBusDest()) {
+    return_to_default_destination(destAddr);
+    my_dev_fam = save_my_dev_fam;
+    my_dev_var = save_my_dev_var;
+    my_dev_oc = save_my_dev_oc;
+    my_dev_serial = save_my_dev_serial;
   }
 }
 
@@ -4317,6 +4351,7 @@ void transmitFile(File dataFile) {
  *   MQTT instance
  * *************************************************************** */
 void resetBoard() {
+  flushDatalogBuffer();  // datalog lines of a running SD/UDP batch must not be lost
   mqtt_disconnect();
   forcedflushToWebClient();
   delay(10);
@@ -4341,6 +4376,7 @@ void resetAverageCalculation() {
     avgValues_Current[i] = 0;
   }
   avgCounter = 1;
+  avgLogBatch = LogBatch();  // drop a running batch, which has already averaged some values with the old counter
   if (LoggingMode & CF_LOGMODE_SD_CARD) {
     SDCard.remove(averagesFileName);
   }
@@ -4458,6 +4494,24 @@ bool createdatalogFileAndWriteHeader() {
   return false;
 }
 
+// Writes a chunk of datalogBuffer at the end of the datalog file, which is open only meanwhile.
+static void writeDatalogChunk(const char* data, size_t len) {
+  File dataFile = SDCard.open(datalogFileName, FILE_APPEND);
+  if (!dataFile) {
+    // if the file isn't open, pop up an error:
+    printToWebClient(MENU_TEXT_DTO "\r\n");
+    printFmtToDebug("Error opening %s!\r\n", datalogFileName);
+    return;
+  }
+  dataFile.write((const byte*)data, len);
+  dataFile.close();
+}
+
+// Writes the datalog lines kept in RAM to the datalog file.
+void flushDatalogBuffer() {
+  datalogBuffer.flush(writeDatalogChunk);
+}
+
 #ifdef ESP32
 uint64_t usedBytes() {
   if (LogDestination == SDCARD) {
@@ -4555,6 +4609,7 @@ void loop() {
   char  cLineBuffer[MaxArrayElement+1];  //
   byte  bPlaceInBuffer;                // index into buffer
   uint16_t log_now = 0;
+  logArbiter.beginPass();
 
   if (network_type == LAN) {
     if (ip_addr[0] == 0 || useDHCP) {
@@ -6388,6 +6443,7 @@ next_parameter:
         }
 
         if (p[1]=='D') { // access datalog file
+          flushDatalogBuffer();  // lines of a running SD/UDP batch: download, graph, deletion and cleanup need the whole file
   #if defined(ESP32)
           if (esp32_save_energy == true && network_type != WLAN) {
             bus->disableInterface();
@@ -7013,47 +7069,21 @@ next_parameter:
       }
       mqtt_process_queued_command();
 
-      if ((((millis() - lastMQTTTime >= (log_interval * 1000)) && log_interval > 0) || log_now > 0) && numLogValues > 0) {
+      if (log_now > 0 && mqttLogBatch.active()) mqttLogNowPending = true;
+      if (!mqttLogBatch.active() && logIntervalDue(millis(), lastMQTTTime, log_interval, log_now > 0 || mqttLogNowPending) && numLogValues > 0) {
+        mqttLogNowPending = false;
         lastMQTTTime = millis();
-        uint8_t destAddr = bus->getBusDest();
-        uint8_t d_addr = destAddr;
-        uint8_t save_my_dev_fam = my_dev_fam;
-        uint8_t save_my_dev_var = my_dev_var;
-        uint16_t save_my_dev_oc = my_dev_oc;
-        uint32_t save_my_dev_serial = my_dev_serial;
-        for (int i=0; i < numLogValues; i++) {
-          if (log_parameters[i].number > 0) {
-            if (log_parameters[i].dest_addr > -1){
-              if(log_parameters[i].dest_addr != d_addr) {
-                d_addr = log_parameters[i].dest_addr;
-                set_temp_destination(log_parameters[i].dest_addr);
-              }
-            } else {
-              if (destAddr != d_addr) {
-                d_addr = destAddr;
-                return_to_default_destination(destAddr);
-                my_dev_fam = save_my_dev_fam;
-                my_dev_var = save_my_dev_var;
-                my_dev_oc = save_my_dev_oc;
-                my_dev_serial = save_my_dev_serial;
-              }
-            }
-            parameter param = log_parameters[i];
-            query(param.number);
-            if ((LoggingMode & CF_LOGMODE_MQTT) && (LoggingMode & CF_LOGMODE_MQTT_ONLY_LOG_PARAMS)) {   // If only log parameters are sent to MQTT broker, we need an exemption here. Otherwise, query() will publish the parameter anyway.
-              mqtt_sendtoBroker(log_parameters[i]);  //Luposoft, put whole unchanged code in new function mqtt_sendtoBroker to use it at other points as well
-            }
+        mqttLogBatch.start();
+      }
+      if (mqttLogBatch.active() && logArbiter.request(LogStepArbiter::MQTT)) {  // one parameter per pass
+        int i = nextNonEmpty(mqttLogBatch, log_parameters, numLogValues);
+        if (i >= 0) {
+          logQueryParameter(log_parameters[i]);
+          if ((LoggingMode & CF_LOGMODE_MQTT) && (LoggingMode & CF_LOGMODE_MQTT_ONLY_LOG_PARAMS)) {   // If only log parameters are sent to MQTT broker, we need an exemption here. Otherwise, query() will publish the parameter anyway.
+            mqtt_sendtoBroker(log_parameters[i]);  //Luposoft, put whole unchanged code in new function mqtt_sendtoBroker to use it at other points as well
           }
         }
-        if (destAddr != d_addr) {
-          return_to_default_destination(destAddr);
-          my_dev_fam = save_my_dev_fam;
-          my_dev_var = save_my_dev_var;
-          my_dev_oc = save_my_dev_oc;
-          my_dev_serial = save_my_dev_serial;
-
-        }
-        if (MQTTPubSubClient != nullptr && !(LoggingMode & CF_LOGMODE_MQTT)) { //Luposoft: user may disable MQTT through web interface
+        if (!mqttLogBatch.active() && MQTTPubSubClient != nullptr && !(LoggingMode & CF_LOGMODE_MQTT)) { //Luposoft: user may disable MQTT through web interface
           // Actual disconnect will be handled a few lines below through mqtt_disconnect().
           printlnToDebug("MQTT will be disconnected on order through web interface");
         }
@@ -7065,10 +7095,12 @@ next_parameter:
   }
 
   if ((LoggingMode & (CF_LOGMODE_SD_CARD|CF_LOGMODE_UDP))) {
-    if (((millis() - lastLogTime >= (log_interval * 1000)) && log_interval > 0) || log_now > 0) {
+    if (log_now > 0 && sdUdpLogBatch.active()) sdUdpLogNowPending = true;
+    if (!sdUdpLogBatch.active() && logIntervalDue(millis(), lastLogTime, log_interval, log_now > 0 || sdUdpLogNowPending)) {
+      sdUdpLogNowPending = false;
 //    SetDateTime(); // receive inital date/time from heating system
       log_now = 0;
-      File dataFile;
+      sdUdpLogOutputs = LoggingMode & CF_LOGMODE_UDP;
       if (LoggingMode & CF_LOGMODE_SD_CARD) {
 #if defined(ESP32)
         uint64_t freespace = totalBytes()-usedBytes();
@@ -7076,15 +7108,9 @@ next_parameter:
         int32_t freespace = SDCard.vol()->freeClusterCount();
 #endif
         if (freespace > minimum_SD_size) {
-          dataFile = SDCard.open(datalogFileName, FILE_APPEND);
-          if (!dataFile) {
-            // if the file isn't open, pop up an error:
-            printToWebClient(MENU_TEXT_DTO "\r\n");
-            printFmtToDebug("Error opening %s!\r\n", datalogFileName);
-          }
+          sdUdpLogOutputs |= CF_LOGMODE_SD_CARD;
         }
       }
-      IPAddress broadcast_ip;
       if (LoggingMode & CF_LOGMODE_UDP) {
         IPAddress local_ip;
         if (network_type == WLAN) {
@@ -7094,56 +7120,38 @@ next_parameter:
         } else {
           local_ip = Ethernet.localIP();
         }
-        broadcast_ip = IPAddress(local_ip[0], local_ip[1], local_ip[2], 0xFF);
+        sdUdpLogBroadcastIp = IPAddress(local_ip[0], local_ip[1], local_ip[2], 0xFF);
       }
-      uint8_t destAddr = bus->getBusDest();
-      uint8_t d_addr = destAddr;
-      uint8_t save_my_dev_fam = my_dev_fam;
-      uint8_t save_my_dev_var = my_dev_var;
-      uint16_t save_my_dev_oc = my_dev_oc;
-      uint32_t save_my_dev_serial = my_dev_serial;
-      for (int i = 0; i < numLogValues; i++) {
+      sdUdpLogBatch.start();
+    }
+    if (sdUdpLogBatch.active() && logArbiter.request(LogStepArbiter::SD_UDP)) {  // one parameter per pass
+      int i = nextNonEmpty(sdUdpLogBatch, log_parameters, numLogValues);
+      if (i >= 0) {
         int outBufLen = 0;
-        if (log_parameters[i].number > 0) {
-          if (log_parameters[i].dest_addr > -1){
-            if (log_parameters[i].dest_addr != d_addr) {
-              d_addr = log_parameters[i].dest_addr;
-              set_temp_destination(log_parameters[i].dest_addr);
-            }
-          } else {
-            if (destAddr != d_addr) {
-              d_addr = destAddr;
-              return_to_default_destination(destAddr);
-              my_dev_fam = save_my_dev_fam;
-              my_dev_var = save_my_dev_var;
-              my_dev_oc = save_my_dev_oc;
-              my_dev_serial = save_my_dev_serial;
-            }
-          }
-          query(log_parameters[i].number);
-          if (decodedTelegram.prognr < 0) continue;
-          if (LoggingMode & CF_LOGMODE_UDP) udp_log.beginPacket(broadcast_ip, UDP_LOG_PORT);
+        logQueryParameter(log_parameters[i]);
+        if (decodedTelegram.prognr >= 0) {
+          // The datalog line is kept in datalogBuffer, so that other requests find the datalog file closed between two steps
+          if (sdUdpLogOutputs & CF_LOGMODE_UDP) udp_log.beginPacket(sdUdpLogBroadcastIp, UDP_LOG_PORT);
           outBufLen += sprintf_P(outBuf + outBufLen, "%lu;%s;%g;", millis(), GetDateTime(outBuf + outBufLen + 80), log_parameters[i].number);
 
           if ((log_parameters[i].number >= (float)BSP_AVERAGES && log_parameters[i].number < (float)BSP_AVERAGES + numAverages)) {
             //averages
             outBufLen += strlen(strcpy(outBuf + outBufLen, STR_24A_TEXT ". "));
           }
-          if (dataFile) {
+          if (sdUdpLogOutputs & CF_LOGMODE_SD_CARD) {
             if (previousDatalogDate.combined != currentDate.combined) {
+              flushDatalogBuffer();  // the position written to the index below is where this line starts
               File indexFile = SDCard.open(datalogIndexFileName, FILE_APPEND);
               if (indexFile) {
                 previousDatalogDate.combined = currentDate.combined;
-                File dataFile = SDCard.open(datalogFileName, FILE_READ);  // workaround line!
+                File dataFile = SDCard.open(datalogFileName, FILE_READ);
                 // Because of https://github.com/espressif/arduino-esp32/issues/11908
                 // dataFile.size() below would currently (2025-10-15) return random numbers
-                // for the dataFile already opened for FILE_APPEND!
-                // As a workaround, the code line above has been added, hiding the original
-                // dataFile with a local variable of the same name.
+                // for a file opened for FILE_APPEND, hence FILE_READ here.
                 // Notes:
-                // - Both the local dataFile and indexFile will be automatically closed
+                // - Both dataFile and indexFile will be automatically closed
                 //   when their scope ends.
-                // - We don't check for success in the workaround code line added above
+                // - We don't check for success in the code line above
                 //   because we really don't expect this to fail here, and we wouldn't
                 //   know how to meaningfully deal with it if it did, anyway.
                 long currentDatalogPosition = dataFile.size();
@@ -7153,38 +7161,33 @@ next_parameter:
               }
               else printFmtToDebug("Error opening %s for writing!\r\n", datalogIndexFileName);
             }
-            dataFile.print(outBuf);
+            datalogBuffer.append(outBuf, writeDatalogChunk);
           }
-          if (LoggingMode & CF_LOGMODE_UDP) udp_log.print(outBuf);
+          if (sdUdpLogOutputs & CF_LOGMODE_UDP) udp_log.print(outBuf);
           outBufLen = 0;
           strcpy(outBuf + outBufLen, decodedTelegram.prognrdescaddr);
-          if (dataFile) dataFile.print(outBuf);
-          if (LoggingMode & CF_LOGMODE_UDP) udp_log.print(outBuf);
+          if (sdUdpLogOutputs & CF_LOGMODE_SD_CARD) datalogBuffer.append(outBuf, writeDatalogChunk);
+          if (sdUdpLogOutputs & CF_LOGMODE_UDP) udp_log.print(outBuf);
           outBufLen = 0;
           if (decodedTelegram.sensorid) {
             outBufLen += sprintf_P(outBuf + outBufLen, "#%d", decodedTelegram.sensorid);
           }
           outBufLen += sprintf_P(outBuf + outBufLen, ";%s;%s\r\n", decodedTelegram.value, decodedTelegram.unit);
-          if (dataFile) dataFile.print(outBuf);
-          if (LoggingMode & CF_LOGMODE_UDP) udp_log.print(outBuf);
-          if (LoggingMode & CF_LOGMODE_UDP) udp_log.endPacket();
+          if (sdUdpLogOutputs & CF_LOGMODE_SD_CARD) datalogBuffer.append(outBuf, writeDatalogChunk);
+          if (sdUdpLogOutputs & CF_LOGMODE_UDP) udp_log.print(outBuf);
+          if (sdUdpLogOutputs & CF_LOGMODE_UDP) udp_log.endPacket();
         }
       }
-      if (dataFile) dataFile.close();
-      lastLogTime = millis();
-      if (destAddr != d_addr) {
-        return_to_default_destination(destAddr);
-        my_dev_fam = save_my_dev_fam;
-        my_dev_var = save_my_dev_var;
-        my_dev_oc = save_my_dev_oc;
-        my_dev_serial = save_my_dev_serial;
+      if (!sdUdpLogBatch.active()) {
+        flushDatalogBuffer();
+        lastLogTime = millis();
       }
     }
   }
 
 // Calculate 24h averages
   if (LoggingMode & CF_LOGMODE_24AVG) {
-    if (millis() / 60000 != lastAvgTime) {
+    if (!avgLogBatch.active() && millis() / 60000 != lastAvgTime) {
       if (avgCounter == 1441) {
         for (int i=0; i<numAverages; i++) {
           avgValues_Old[i] = avgValues[i];
@@ -7192,72 +7195,46 @@ next_parameter:
         }
         avgCounter = 1;
       }
-
-      uint8_t destAddr = bus->getBusDest();
-      uint8_t d_addr = destAddr;
-      uint8_t save_my_dev_fam = my_dev_fam;
-      uint8_t save_my_dev_var = my_dev_var;
-      uint16_t save_my_dev_oc = my_dev_oc;
-      uint32_t save_my_dev_serial = my_dev_serial;
-      for (int i = 0; i < numAverages; i++) {
-        if (avg_parameters[i].number > 0) {
-          if (avg_parameters[i].dest_addr > -1){
-            if (avg_parameters[i].dest_addr != d_addr) {
-              d_addr = avg_parameters[i].dest_addr;
-              set_temp_destination(d_addr);
-//              GetDevId();
-            }
+      avgLogBatch.start();
+    }
+    if (avgLogBatch.active() && logArbiter.request(LogStepArbiter::AVERAGES)) {  // one parameter per pass
+      int i = nextNonEmpty(avgLogBatch, avg_parameters, numAverages);
+      if (i >= 0) {
+        logQueryParameter(avg_parameters[i]);
+        float reading = strtod(decodedTelegram.value,NULL);
+        printFmtToDebug("%f\r\n", reading);
+        if (isnan(reading)) {} else {
+          avgValues_Current[i] = (avgValues_Current[i] * (avgCounter-1) + reading) / avgCounter;
+          if (avgValues_Old[i] == -9999) {
+            avgValues[i] = avgValues_Current[i];
           } else {
-            if (destAddr != d_addr) {
-              d_addr = destAddr;
-              return_to_default_destination(destAddr);
-              my_dev_fam = save_my_dev_fam;
-              my_dev_var = save_my_dev_var;
-              my_dev_oc = save_my_dev_oc;
-              my_dev_serial = save_my_dev_serial;
-            }
+            avgValues[i] = ((avgValues_Old[i]*(1440-avgCounter))+(avgValues_Current[i]*avgCounter)) / 1440;
           }
-          query(avg_parameters[i].number);
-          float reading = strtod(decodedTelegram.value,NULL);
-          printFmtToDebug("%f\r\n", reading);
-          if (isnan(reading)) {} else {
-            avgValues_Current[i] = (avgValues_Current[i] * (avgCounter-1) + reading) / avgCounter;
-            if (avgValues_Old[i] == -9999) {
-              avgValues[i] = avgValues_Current[i];
-            } else {
-              avgValues[i] = ((avgValues_Old[i]*(1440-avgCounter))+(avgValues_Current[i]*avgCounter)) / 1440;
-            }
-          }
-          printFmtToDebug("%f\r\n", avgValues[i]);
         }
+        printFmtToDebug("%f\r\n", avgValues[i]);
       }
-      if (destAddr != d_addr) {
-        return_to_default_destination(destAddr);
-        my_dev_fam = save_my_dev_fam;
-        my_dev_var = save_my_dev_var;
-        my_dev_oc = save_my_dev_oc;
-        my_dev_serial = save_my_dev_serial;
-      }
+      if (!avgLogBatch.active()) {
+        avgCounter++;
+        lastAvgTime = millis() / 60000;
 
-      avgCounter++;
-      lastAvgTime = millis() / 60000;
-
-      // write averages to SD card to protect from power off
-      if ((LoggingMode & CF_LOGMODE_SD_CARD) && avg_parameters[0].number > 0) { //write averages if at least one value is set
-        File avgfile = SDCard.open(averagesFileName, FILE_WRITE);
-        if (avgfile) {
-          avgfile.seek(0);
-          for (int i = 0; i < numAverages; i++) {
-            sprintf_P(outBuf, "%f\r\n%f\r\n%f\r\n", avgValues[i], avgValues_Old[i], avgValues_Current[i]);
-            avgfile.print(outBuf);
+        // write averages to SD card to protect from power off
+        if ((LoggingMode & CF_LOGMODE_SD_CARD) && avg_parameters[0].number > 0) { //write averages if at least one value is set
+          File avgfile = SDCard.open(averagesFileName, FILE_WRITE);
+          if (avgfile) {
+            avgfile.seek(0);
+            for (int i = 0; i < numAverages; i++) {
+              sprintf_P(outBuf, "%f\r\n%f\r\n%f\r\n", avgValues[i], avgValues_Old[i], avgValues_Current[i]);
+              avgfile.print(outBuf);
+            }
+            avgfile.println(avgCounter);
+            avgfile.close();
           }
-          avgfile.println(avgCounter);
-          avgfile.close();
         }
       }
     }
   } else {
     avgCounter = 1;
+    avgLogBatch = LogBatch();  // a running batch must not go on once the counter has been reset
   }
 
   {
