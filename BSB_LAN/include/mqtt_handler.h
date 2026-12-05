@@ -1,5 +1,8 @@
+#include "../src/MqttCommandQueue/MqttCommandQueue.h"
+
 char *build_pvalstr(bool extended);
 unsigned long mqtt_reconnect_timer;
+MqttCommandQueue<MQTT_CMD_QUEUE_LEN, MQTT_CMD_TOPIC_LEN, MQTT_CMD_PAYLOAD_LEN> mqttCommands;  // filled by mqtt_callback(), executed by mqtt_process_queued_command()
 
 #define MQTT_SENSOR 1
 #define MQTT_BINARY_SENSOR 2
@@ -519,6 +522,7 @@ bool mqtt_connect() {
  */
 
 void mqtt_disconnect() {
+  while (!mqttCommands.empty()) mqttCommands.popFront();  // Commands still queued are not executed once MQTT is turned off.
   if (MQTTPubSubClient) {
     if (MQTTPubSubClient->connected()) {
       printlnToDebug("Disconnect from MQTT broker, updating will topic");
@@ -534,9 +538,9 @@ void mqtt_disconnect() {
   }
 }
 
-//Luposoft: Funktionen mqtt_callback
-/*  Function: mqtt_callback()
- *  Does:     will call by MQTTPubSubClient.loop() when incomming mqtt-message from broker
+//Luposoft: Funktionen mqtt_callback (body now in mqtt_process_command(); mqtt_callback() below only queues)
+/*  Function: mqtt_process_command()
+ *  Does:     executes an incoming mqtt-message from broker, queued by mqtt_callback()
  *            Example: set <mqtt2Server> publish <MQTTTopicPrefix> S700=1
               send command to heater and return an acknowledge to broker
  * Pass parameters:
@@ -550,7 +554,7 @@ void mqtt_disconnect() {
  *  Ethernet instance
  * *************************************************************** */
 
-void mqtt_callback(char* topic, byte* passed_payload, unsigned int length) {
+void mqtt_process_command(char* topic, byte* passed_payload, unsigned int length) {
   uint8_t destAddr = bus->getBusDest();
   uint8_t save_my_dev_fam = my_dev_fam;
   uint8_t save_my_dev_var = my_dev_var;
@@ -681,4 +685,38 @@ void mqtt_callback(char* topic, byte* passed_payload, unsigned int length) {
     my_dev_serial = save_my_dev_serial;
   }
 
+}
+
+// Called by MQTTPubSubClient->loop() for each message from the broker. topic
+// and payload point into the PubSubClient buffer, which its next loop()
+// overwrites, and loop() also runs inside bus waits (mqtt_service_in_wait()),
+// where the bus must not be used. So the message is only copied into
+// mqttCommands, for mqtt_process_queued_command(). Echoes of our own
+// publications (we subscribe to "<prefix>/#") never take a place there.
+void mqtt_callback(char* topic, byte* payload, unsigned int length) {
+  if (mqttIsOwnPublication(topic, MQTTTopicPrefix)) return;
+  if (!mqttCommands.push(topic, payload, length)) {
+    printFmtToDebug("MQTT message dropped (queue full, or topic or payload too long): %s\r\n", topic);
+  }
+}
+
+// Executes the oldest queued MQTT message, if any; called once per loop()
+// pass. The entry stays queued while it runs, so that mqtt_service_in_wait()
+// only reads new messages while there is room for them.
+void mqtt_process_queued_command() {
+  char* topic;
+  uint8_t* payload;
+  unsigned int length;
+  if (!mqttCommands.front(topic, payload, length)) return;
+  mqtt_process_command(topic, payload, length);
+  mqttCommands.popFront();
+}
+
+// Called by busWaitService() during long bus waits: keeps the broker
+// connection alive and queues incoming messages. Never connects, since
+// mqtt_connect() may block on TCP, and never publishes.
+void mqtt_service_in_wait() {
+  if (localAP || !mqtt_broker_addr[0] || !(LoggingMode & CF_LOGMODE_MQTT)) return;  // same condition as in loop()
+  if (MQTTPubSubClient == nullptr || !MQTTPubSubClient->connected() || !mqttCommands.hasRoom()) return;
+  MQTTPubSubClient->loop();
 }

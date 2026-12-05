@@ -7,7 +7,7 @@
  * other requests; loop() takes them one by one, in arrival order, and handles
  * them as before. busWaitService() is the bus driver's wait hook: it runs
  * httpReception() during long bus waits, so the whitelist keeps answering
- * while loop() is busy.
+ * while loop() is busy. It also runs mqtt_service_in_wait() (mqtt_handler.h).
  *
  * A whitelist route may thus run in the middle of any other route, inside a
  * bus wait. serveWhitelistSlot() saves and restores what the routes share
@@ -206,5 +206,6 @@ void busWaitService() {
   esp_task_wdt_reset();
 #endif
   httpReception();
+  mqtt_service_in_wait();
   running = false;
 }
